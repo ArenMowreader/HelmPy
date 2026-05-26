@@ -41,7 +41,7 @@ If you don't have Python installed, download it from [python.org](https://www.py
 
 2. **Navigate to Project Directory**
    ```bash
-   cd HelmPRO
+   cd HelmPy
    ```
 
 3. **Install Required Packages**
@@ -162,8 +162,8 @@ The GUI should open without errors. If you see any error messages, check the tro
 #### 1. "No such file or directory: MWS_wire_data.csv"
 **Solution**: Make sure you're running the application from the correct directory:
 ```bash
-# Run from the HelmPRO directory, not from src/
-cd HelmPRO
+# Run from the HelmPy directory, not from src/
+cd HelmPy
 python src/run_helm_opt_GUI.py
 ```
 
@@ -214,7 +214,7 @@ If you encounter issues not covered here:
 2. **Clone Your Fork**
    ```bash
    git clone <your-fork-url>
-   cd HelmPRO
+   cd HelmPy
    ```
 
 3. **Create Development Environment**
@@ -250,7 +250,7 @@ To remove the application:
 
 3. **Remove Project Directory**
    ```bash
-   rm -rf HelmPRO  # or delete the folder manually
+   rm -rf HelmPy  # or delete the folder manually
    ```
 
 4. **Uninstall Packages** (optional)

@@ -19,7 +19,7 @@ The application provides two main optimization stages and an intuitive graphical
 1. **Open Terminal/Command Prompt**
 2. **Navigate to Project Directory**
    ```bash
-   cd HelmPRO
+   cd HelmPy
    ```
 3. **Run the Application**
    ```bash

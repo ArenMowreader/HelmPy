@@ -3,7 +3,7 @@ Electromagnet Field Simulation
 
 Provides classes and methods to simulate the magnetic field of an electromagnet.
 
-Uses Finite Element Method to create and analyze the magnetic field of three
+Uses numerical integration to create and analyze the magnetic field of three
 dimensional coils using the Biot-Savart law.
 
 Classes:
@@ -171,6 +171,8 @@ class Emag:
         Total length (m) of wire 
     wire_resistance : float
         Resistance (ohms) of wire at present length
+    resistance_offset : float
+        Offset in resistance due to cable and connectors
     wire_weight : float
         Weight (lbs) of wire at present length
     current : float
@@ -182,6 +184,8 @@ class Emag:
         Power (W) at present length of wire
     field : ndarray
         Array of shape (n_points, 3) containing the field values at each point.
+    b_field : ndarray
+        Array of shape (n_points, 3) containing the b-field values at each point.
     """
     def __init__(self, power_supply, wire):
         
@@ -207,6 +211,7 @@ class Emag:
         self.coil_length = 0
         self.weight = 0
         self.resistance = 0
+        self.resistance_offset = 0
         self.power = 0
         self.current = 0
         self.voltage = 0
@@ -311,7 +316,7 @@ class Emag:
         Modifies self.resistance by multiplying the coil length by the wire's
         resistance per meter.
         """
-        self.resistance = self.coil_length * self.wire.ohms_per_meter
+        self.resistance = self.coil_length * self.wire.ohms_per_meter + self.resistance_offset
 
     def calc_power(self):
         """
@@ -636,9 +641,24 @@ class Emag:
         
         plt.show()
 
-    def plot_b_field(self, index=None):
+    def plot_b_field(self, index=None, norm=True, arrow_scale=0.1):
         """
         Plot the b-field in 3D along with coil geometry.
+
+        Parameters
+        ----------
+        index : int, optional
+            Index of the geometry to plot. Default is None.
+        norm : bool, optional
+            Normalize the b-field vectors to equal length. Default is True.
+        arrow_scale : float, optional
+            Arrow length as a fraction of the field grid extent. Default is 0.1
+            (10% of the grid width). Decrease to shorten arrows, increase to
+            lengthen them.
+
+        Returns
+        -------
+        None
         """
         # Create 3D figure
         fig = plt.figure(figsize=(12, 10))
@@ -659,11 +679,13 @@ class Emag:
 
         # Plot b-field vectors
         if self.b_field.size > 0:
-            # Reduce density for better visualization (plot every nth vector)
-            step = max(1, len(self.field) // 1000)  # Show max 100 vectors
+            step = max(1, len(self.field) // 1000)
+            # Scale arrow length to the physical extent of the field grid
+            grid_extent = np.max(self.field, axis=0) - np.min(self.field, axis=0)
+            arrow_length = np.max(grid_extent) * arrow_scale
             ax.quiver(self.field[::step, 0], self.field[::step, 1], self.field[::step, 2],
                      self.b_field[::step, 0], self.b_field[::step, 1], self.b_field[::step, 2],
-                     length=.05, normalize=True, color='green', alpha=0.6, label='Magnetic Field')
+                     length=arrow_length, normalize=norm, color='green', alpha=0.6, label='Magnetic Field')
         
         # Set labels and title
         ax.set_xlabel('X (m)')
@@ -1100,6 +1122,166 @@ class Emag:
         
         return b_field
        
+    def calc_b_field_gpu(self, chunk_size=512):
+        """
+        GPU-accelerated Biot-Savart field calculation using CuPy.
+        Falls back to NumPy transparently if CuPy is not available.
+
+        Parameters
+        ----------
+        chunk_size : int, optional
+            Number of field points processed per GPU batch. Reduce if you
+            run out of VRAM, increase to improve throughput. Default is 512.
+
+        Returns
+        -------
+        None
+
+        Notes
+        -----
+        Modifies self.b_field. Coil arrays are transferred to the GPU once
+        before the chunked loop to minimise host-device traffic.
+
+        Raises
+        ------
+        ValueError
+            If self.field is not defined.
+        """
+        try:
+            import cupy as cp
+            cp.array([0])  # trigger kernel compilation check — catches missing nvrtc.dll
+            xp = cp
+        except Exception:
+            xp = np  # fall back to CPU if CuPy is missing or CUDA runtime is broken
+
+        if self.field.size == 0:
+            raise ValueError("calc_b_field_gpu: field must be defined")
+
+        self.calc_delta()
+
+        mu_0 = 4 * np.pi * 1e-7
+        const = (mu_0 * self.current) / (4 * np.pi)
+
+        n_field = self.field.shape[0]
+        b_field = np.zeros((n_field, 3), dtype=np.float64)
+
+        def _prep(geom, delta):
+            """Transfer coil segment to device; return (None, None) if empty."""
+            if geom.size == 0 or delta.size == 0:
+                return None, None
+            delta_padded = np.concatenate((delta, delta[-1:, :]))  # match geometry length
+            return xp.asarray(geom), xp.asarray(delta_padded)[xp.newaxis, :, :]  # (1, N_coil, 3)
+
+        g1, d1 = _prep(self.geometry_1, self.delta_geometry_1)
+        g2, d2 = _prep(self.geometry_2, self.delta_geometry_2)
+
+        field_gpu = xp.asarray(self.field)
+
+        for start in range(0, n_field, chunk_size):
+            end = min(start + chunk_size, n_field)
+            fp = field_gpu[start:end, xp.newaxis, :]  # (chunk, 1, 3)
+            chunk_b = xp.zeros((end - start, 3), dtype=xp.float64)
+
+            for geom, delta in [(g1, d1), (g2, d2)]:
+                if geom is None:
+                    continue
+                disp = fp - geom[xp.newaxis, :, :]                      # (chunk, N_coil, 3)
+                mag_cubed = xp.linalg.norm(disp, axis=2) ** 3           # (chunk, N_coil)
+                cross = xp.cross(delta, disp, axis=2)                    # (chunk, N_coil, 3)
+                integrand = cross / mag_cubed[:, :, xp.newaxis]
+                chunk_b += xp.sum(integrand, axis=1)                     # (chunk, 3)
+
+            chunk_b *= const
+
+            if xp is not np:
+                b_field[start:end] = cp.asnumpy(chunk_b)
+            else:
+                b_field[start:end] = chunk_b
+
+        self.b_field = b_field
+
+    def calc_b_field_trapz_gpu(self, chunk_size=512):
+        """
+        GPU-accelerated Biot-Savart field calculation using trapezoidal
+        integration and CuPy. Falls back to NumPy if CuPy is not available.
+
+        Eliminates the Python-level nested for-loops present in
+        calc_b_field_trapz by using vectorised xp.trapz along the coil axis,
+        which improves performance both on CPU and GPU.
+
+        Parameters
+        ----------
+        chunk_size : int, optional
+            Number of field points processed per GPU batch. Default is 512.
+
+        Returns
+        -------
+        ndarray
+            Magnetic field array of shape (n_field_points, 3).
+
+        Notes
+        -----
+        Does not modify self.b_field; returns the result instead, matching
+        the behaviour of calc_b_field_trapz.
+
+        Raises
+        ------
+        ValueError
+            If self.field is not defined.
+        """
+        try:
+            import cupy as cp
+            cp.array([0])  # trigger kernel compilation check — catches missing nvrtc.dll
+            xp = cp
+        except Exception:
+            xp = np
+
+        if self.field.size == 0:
+            raise ValueError("calc_b_field_trapz_gpu: field must be defined")
+
+        self.calc_delta()
+
+        mu_0 = 4 * np.pi * 1e-7
+        const = (mu_0 * self.current) / (4 * np.pi)
+
+        n_field = self.field.shape[0]
+        b_field = np.zeros((n_field, 3), dtype=np.float64)
+
+        def _prep(geom, delta):
+            if geom.size == 0 or delta.size == 0:
+                return None, None
+            delta_padded = np.concatenate((delta, delta[-1:, :]))
+            return xp.asarray(geom), xp.asarray(delta_padded)[xp.newaxis, :, :]
+
+        g1, d1 = _prep(self.geometry_1, self.delta_geometry_1)
+        g2, d2 = _prep(self.geometry_2, self.delta_geometry_2)
+
+        field_gpu = xp.asarray(self.field)
+
+        for start in range(0, n_field, chunk_size):
+            end = min(start + chunk_size, n_field)
+            fp = field_gpu[start:end, xp.newaxis, :]  # (chunk, 1, 3)
+            chunk_b = xp.zeros((end - start, 3), dtype=xp.float64)
+
+            for geom, delta in [(g1, d1), (g2, d2)]:
+                if geom is None:
+                    continue
+                disp = fp - geom[xp.newaxis, :, :]                      # (chunk, N_coil, 3)
+                mag_cubed = xp.linalg.norm(disp, axis=2) ** 3           # (chunk, N_coil)
+                cross = xp.cross(delta, disp, axis=2)                    # (chunk, N_coil, 3)
+                integrand = cross / mag_cubed[:, :, xp.newaxis]          # (chunk, N_coil, 3)
+                # Vectorised trapz along the coil axis — no Python loops
+                chunk_b += xp.trapz(integrand, axis=1)                   # (chunk, 3)
+
+            chunk_b *= const
+
+            if xp is not np:
+                b_field[start:end] = cp.asnumpy(chunk_b)
+            else:
+                b_field[start:end] = chunk_b
+
+        return b_field
+
     def reshape_field_for_plotting(self, points_per_axis):
         """
         Reshape the field array back to meshgrid format for plotting.

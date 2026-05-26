@@ -22,7 +22,7 @@ geometric constraints.
 ## Project Structure
 
 ```
-HelmPRO/
+HelmPy/
 ├── src/                          # Source code
 │   ├── helm_opt_GUI.py          # Main GUI application
 │   ├── run_helm_opt_GUI.py      # GUI launcher script
